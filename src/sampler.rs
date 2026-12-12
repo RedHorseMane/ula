@@ -133,13 +133,16 @@ impl Sampler {
                 self.pio.uninstall(old);
                 let program = trigger.compile();
                 let program = self.pio.install(&program).unwrap();
-                let (sm, rx, tx) = PIOBuilder::from_installed_program(program)
+                let (mut sm, rx, tx) = PIOBuilder::from_installed_program(program)
                     .out_shift_direction(ShiftDirection::Left)
                     .in_shift_direction(ShiftDirection::Left)
                     .clock_divisor_fixed_point(self.divisor + 1, 0)
                     .autopush(true)
                     .in_pin_base(PIN_BASE as _)
                     .build(sm);
+
+                sm.clear_fifos();
+
                 let mut transfer = single_buffer::Config::new(ch, rx, sample_mem);
                 transfer.pace(Pace::PreferSource);
                 let transfer = transfer.start();
