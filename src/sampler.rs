@@ -135,6 +135,7 @@ impl Sampler {
                 let program = self.pio.install(&program).unwrap();
                 let (sm, rx, tx) = PIOBuilder::from_installed_program(program)
                     .out_shift_direction(ShiftDirection::Left)
+                    .in_shift_direction(ShiftDirection::Left)
                     .clock_divisor_fixed_point(self.divisor + 1, 0)
                     .autopush(true)
                     .in_pin_base(PIN_BASE as _)
