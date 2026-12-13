@@ -153,6 +153,25 @@ impl Sampler {
         }
     }
 
+    /// Encodes four captured samples for the selected channel groups.
+    /// Returns the encoded bytes and the number of valid bytes.
+    fn encode_chunk(chunk: &[u32], ch_groups: [bool; 2]) -> ([u8; 8], usize) {
+        let s02 = chunk[1].to_le_bytes();
+        let s13 = chunk[0].to_le_bytes();
+
+        match ch_groups {
+            [true, false] => ([s02[0], s02[2], s13[0], s13[2], 0, 0, 0, 0], 4),
+            [false, true] => ([s02[1], s02[3], s13[1], s13[3], 0, 0, 0, 0], 4),
+            [true, true] => (
+                [
+                    s02[0], s02[1], s02[2], s02[3], s13[0], s13[1], s13[2], s13[3],
+                ],
+                8,
+            ),
+            _ => ([0; 8], 0),
+        }
+    }
+
     /// Drains the acquired data and sends it over the serial port.
     ///
     /// # Arguments
@@ -170,25 +189,10 @@ impl Sampler {
                     let (ch, rx, sample_mem) = tx.abort();
                     // Iterate over the sample memory and send data based on channel groups.
                     for chunk in sample_mem.chunks(2).take(self.samples + 1).rev() {
-                        let s02 = chunk[1].to_le_bytes();
-                        let s13 = chunk[0].to_le_bytes();
-                        match self.ch_groups {
-                            [true, false] => {
-                                // Send specific bits for channel group 0.
-                                serial.write(&[s02[0], s02[2], s13[0], s13[2]]).ok();
-                            }
-                            [false, true] => {
-                                // Send specific bits for channel group 1.
-                                serial.write(&[s02[1], s02[3], s13[1], s13[3]]).ok();
-                            }
-                            [true, true] => {
-                                // Send all bits if both channel groups are active.
-                                serial.write(&s02).ok();
-                                serial.write(&s13).ok();
-                            }
-                            _ => {
-                                // Do not send data if no channel groups are active.
-                            }
+                        let (bytes, len) = Self::encode_chunk(chunk, self.ch_groups);
+
+                        for part in bytes[..len].chunks(4) {
+                            serial.write(part).ok();
                         }
                     }
                     // Return the DMA channel and sample memory to standby.
