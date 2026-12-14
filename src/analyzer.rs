@@ -85,10 +85,10 @@ impl LogicAnalyzer {
     ///
     /// Drains the sampler's data into the serial port and turns off the status LED.
     pub fn acquisition_done(&mut self) {
-        self.sampler.drain(&mut self.serial);
+        self.sampler.acquisition_complete();
+        self.sampler.resume_transmission(&mut self.serial);
         self.status_led.set_low().unwrap();
     }
-
     /// Polls the serial interface for incoming commands and processes them.
     pub fn poll_serial(&mut self) {
         if self.usb_dev.poll(&mut [&mut self.serial]) {
@@ -99,7 +99,7 @@ impl LogicAnalyzer {
                         // Reset the needle index.
                         self.needle = 0;
                     }
-                    SumpCommand::Arm => {
+                    SumpCommand::Arm if !self.sampler.is_transmitting() => {
                         // Activate the status LED and start the sampler with the current trigger.
                         self.status_led.set_high().unwrap();
                         self.sampler.start(self.trigger);
@@ -128,11 +128,11 @@ impl LogicAnalyzer {
                         // Set the trigger delay for a specific stage.
                         self.trigger.set_delay(stage as _, delay);
                     }
-                    SumpCommand::GetId => {
+                    SumpCommand::GetId if !self.sampler.is_transmitting() => {
                         // Send the device ID over the serial port.
                         self.serial.write(b"1ALS").ok();
                     }
-                    SumpCommand::GetMeta => {
+                    SumpCommand::GetMeta if !self.sampler.is_transmitting() => {
                         // Send metadata information over the serial port.
                         self.serial.write(&[0x01]).ok();
                         self.serial.write(b"uLA: Micro Logic Analyzer").ok();
@@ -146,12 +146,16 @@ impl LogicAnalyzer {
                             .write(&[0x24, 0x00, 0x00, 0x00, 0x02, 0x00])
                             .ok();
                     }
+                    SumpCommand::Arm | SumpCommand::GetId | SumpCommand::GetMeta => {
+                        defmt::warn!("Command rejected: transmission in progress");
+                    }
                     _ => {
                         // Ignore unrecognized commands.
                     }
                 }
             }
         }
+        self.sampler.resume_transmission(&mut self.serial);
     }
 
     /// Parses incoming serial data to identify and construct Sump commands.

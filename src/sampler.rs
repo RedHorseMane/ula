@@ -6,6 +6,13 @@ type Ingest = (
     Tx<(pac::PIO0, hal::pio::SM0)>,
 );
 
+/// Tracks the progress of a USB sample transmission.
+struct Transmission {
+    remaining_chunks: usize,
+    byte_offset: usize,
+    ch_groups: [bool; 2],
+}
+
 /// Enumeration representing the current state of the sink.
 enum Sink {
     /// Data transfer is in progress with a single buffer.
@@ -23,6 +30,15 @@ enum Sink {
             Rx<(pac::PIO0, SM0)>,
             &'static mut [u32; SAMPLE_MEMORY / 4],
         ),
+    ),
+    /// Captured samples are being transmitted over USB.
+    Transmitting(
+        (
+            Channel<CH11>,
+            Rx<(pac::PIO0, SM0)>,
+            &'static mut [u32; SAMPLE_MEMORY / 4],
+        ),
+        Transmission,
     ),
 }
 
@@ -119,6 +135,10 @@ impl Sampler {
     ///
     /// * `trigger` - The trigger configuration to use.
     pub fn start(&mut self, trigger: Trigger) {
+        if self.is_transmitting() {
+            defmt::warn!("ARM rejected: transmission in progress");
+            return;
+        }
         // Retrieve the current DMA channel and PIO resources.
         let (ch, rx, sample_mem) = match self.sink.take() {
             Some(Sink::StandBy(dma)) => dma,
@@ -172,32 +192,92 @@ impl Sampler {
         }
     }
 
-    /// Drains the acquired data and sends it over the serial port.
-    ///
-    /// # Arguments
-    ///
-    /// * `serial` - Mutable reference to the serial port for data transmission.
-    pub fn drain(&mut self, serial: &mut SerialPort<'_, UsbBus>) {
+    /// Returns true while captured samples are awaiting USB transmission.
+    pub fn is_transmitting(&self) -> bool {
+        matches!(&self.sink, Some(Sink::Transmitting(_, _)))
+    }
+    /// Prepares a completed acquisition for USB transmission.
+    pub fn acquisition_complete(&mut self) {
         if let Some(sink) = self.sink.take() {
             match sink {
                 Sink::StandBy((mut ch, rx, sample_mem)) => {
                     ch.check_irq0();
                     self.sink = Some(Sink::StandBy((ch, rx, sample_mem)));
                 }
+
                 Sink::InProgress(mut tx) => {
                     tx.check_irq0();
                     let (ch, rx, sample_mem) = tx.abort();
-                    // Iterate over the sample memory and send data based on channel groups.
-                    for chunk in sample_mem.chunks(2).take(self.samples + 1).rev() {
-                        let (bytes, len) = Self::encode_chunk(chunk, self.ch_groups);
 
-                        for part in bytes[..len].chunks(4) {
-                            serial.write(part).ok();
+                    let transmission = Transmission {
+                        remaining_chunks: (self.samples + 1).min(sample_mem.len() / 2),
+                        byte_offset: 0,
+                        ch_groups: self.ch_groups,
+                    };
+
+                    self.sink = Some(Sink::Transmitting((ch, rx, sample_mem), transmission));
+                }
+
+                Sink::Transmitting((mut ch, rx, sample_mem), transmission) => {
+                    ch.check_irq0();
+                    self.sink = Some(Sink::Transmitting((ch, rx, sample_mem), transmission));
+                }
+            }
+        }
+    }
+    /// Sends captured samples until transmission completes
+    /// or the USB serial buffer cannot accept more data.
+    pub fn resume_transmission(&mut self, serial: &mut SerialPort<'_, UsbBus>) {
+        let Some(sink) = self.sink.take() else {
+            return;
+        };
+
+        match sink {
+            Sink::Transmitting(resources, mut transmission) => {
+                let (_, _, sample_mem) = &resources;
+
+                while transmission.remaining_chunks > 0 {
+                    let index = (transmission.remaining_chunks - 1) * 2;
+
+                    let (bytes, len) =
+                        Self::encode_chunk(&sample_mem[index..index + 2], transmission.ch_groups);
+
+                    if len == 0 {
+                        transmission.remaining_chunks = 0;
+                        break;
+                    }
+
+                    match serial.write(&bytes[transmission.byte_offset..len]) {
+                        Ok(0) => break,
+
+                        Ok(n) => {
+                            transmission.byte_offset += n;
+
+                            if transmission.byte_offset == len {
+                                transmission.remaining_chunks -= 1;
+                                transmission.byte_offset = 0;
+                            }
+                        }
+
+                        Err(usb_device::UsbError::WouldBlock) => break,
+
+                        Err(err) => {
+                            defmt::error!("USB write failed: {:?}", defmt::Debug2Format(&err));
+                            self.sink = Some(Sink::StandBy(resources));
+                            return;
                         }
                     }
-                    // Return the DMA channel and sample memory to standby.
-                    self.sink = Some(Sink::StandBy((ch, rx, sample_mem)));
                 }
+
+                if transmission.remaining_chunks == 0 {
+                    self.sink = Some(Sink::StandBy(resources));
+                } else {
+                    self.sink = Some(Sink::Transmitting(resources, transmission));
+                }
+            }
+
+            other => {
+                self.sink = Some(other);
             }
         }
     }
